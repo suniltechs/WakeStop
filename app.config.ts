@@ -73,4 +73,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   web: {
     favicon: './assets/favicon.png',
   },
+  extra: {
+    eas: {
+      projectId: '43a354a2-0fa8-49ee-8f64-f25c3f555e32',
+    },
+  },
 });

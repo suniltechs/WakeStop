@@ -5,6 +5,21 @@ Native. Choose a stop, lock the phone, and the app raises a loud notification,
 vibrates, and opens a large dismiss/snooze screen when the device enters the
 chosen radius.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td width="33%"><img src="assets/wakestop/1.jpeg" alt="WakeStop screenshot 1" width="100%"></td>
+    <td width="33%"><img src="assets/wakestop/2.jpeg" alt="WakeStop screenshot 2" width="100%"></td>
+    <td width="33%"><img src="assets/wakestop/3.jpeg" alt="WakeStop screenshot 3" width="100%"></td>
+  </tr>
+  <tr>
+    <td align="center">1</td>
+    <td align="center">2</td>
+    <td align="center">3</td>
+  </tr>
+</table>
+
 ## What is implemented
 
 - Geoapify destination autocomplete with coordinates returned in one request
