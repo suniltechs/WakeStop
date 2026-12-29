@@ -20,15 +20,21 @@ import {
   destinationFromCoordinates,
   getPlaceDestination,
   GeoapifyConfigurationError,
+  reverseGeocodeCoordinates,
 } from '../services/geoapify';
 import type { AppColors } from '../theme';
 import { useAppTheme } from '../themeContext';
+import { parseCoordinateInput } from '../utils/coordinates';
+
+// Place-name lookup for typed coordinates is a nicety; never block on it.
+const COORDINATE_NAME_TIMEOUT_MS = 4_000;
 
 type Props = {
   value: Destination | null;
   origin?: Coordinates;
   onChange: (destination: Destination | null) => void;
   onOpenMap: () => void;
+  placeholder?: string;
 };
 
 export function DestinationSearch({
@@ -36,6 +42,7 @@ export function DestinationSearch({
   origin,
   onChange,
   onOpenMap,
+  placeholder = 'Search stop or enter lat, lng',
 }: Props) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -43,14 +50,24 @@ export function DestinationSearch({
   const [suggestions, setSuggestions] = useState<PlaceSuggestion[]>([]);
   const [loading, setLoading] = useState(false);
   const [locating, setLocating] = useState(false);
+  const [resolvingCoordinates, setResolvingCoordinates] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const geoapifyConfigured = useMemo(
     () => Boolean(process.env.EXPO_PUBLIC_GEOAPIFY_API_KEY?.trim()),
     [],
   );
+  const typedCoordinates = useMemo(
+    () => parseCoordinateInput(query),
+    [query],
+  );
 
   useEffect(() => {
-    if (value || query.trim().length < 3) {
+    if (
+      value ||
+      typedCoordinates ||
+      !geoapifyConfigured ||
+      query.trim().length < 3
+    ) {
       setSuggestions([]);
       setLoading(false);
       return;
@@ -82,13 +99,45 @@ export function DestinationSearch({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [origin, query, value]);
+  }, [geoapifyConfigured, origin, query, typedCoordinates, value]);
 
   const selectSuggestion = (suggestion: PlaceSuggestion) => {
     setError(null);
     onChange(getPlaceDestination(suggestion));
     setQuery('');
     setSuggestions([]);
+  };
+
+  const selectTypedCoordinates = async () => {
+    if (!typedCoordinates) return;
+    const { latitude, longitude } = typedCoordinates;
+    const pinned = destinationFromCoordinates(latitude, longitude);
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      COORDINATE_NAME_TIMEOUT_MS,
+    );
+
+    setResolvingCoordinates(true);
+    setError(null);
+    try {
+      const resolved = await reverseGeocodeCoordinates(
+        latitude,
+        longitude,
+        controller.signal,
+      ).catch(() => pinned);
+      // Keep the exact typed point; only borrow the nearby place name.
+      onChange({
+        ...pinned,
+        name: resolved.name,
+        address: resolved.address,
+      });
+      setQuery('');
+      setSuggestions([]);
+    } finally {
+      clearTimeout(timer);
+      setResolvingCoordinates(false);
+    }
   };
 
   const useCurrentLocation = async () => {
@@ -139,7 +188,7 @@ export function DestinationSearch({
     return (
       <View style={styles.selectedCard}>
         <View style={styles.pin}>
-          <Text style={styles.pinText}>◎</Text>
+          <Octicons color={colors.white} name="location" size={22} />
         </View>
         <View style={styles.selectedCopy}>
           <Text style={styles.selectedName}>{value.name}</Text>
@@ -189,11 +238,10 @@ export function DestinationSearch({
               accessibilityLabel="Search destination"
               autoCapitalize="words"
               autoCorrect={false}
-              editable={geoapifyConfigured}
               placeholder={
                 geoapifyConfigured
-                  ? 'Search your stop'
-                  : 'Place search unavailable'
+                  ? placeholder
+                  : 'Enter latitude, longitude'
               }
               placeholderTextColor={colors.muted}
               style={styles.input}
@@ -202,6 +250,41 @@ export function DestinationSearch({
             />
             {loading ? <ActivityIndicator color={colors.teal} /> : null}
           </View>
+
+          {typedCoordinates ? (
+            <View style={styles.results}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={resolvingCoordinates}
+                style={({ pressed }) => [
+                  styles.result,
+                  styles.coordinateResult,
+                  pressed && styles.resultPressed,
+                ]}
+                onPress={() => void selectTypedCoordinates()}
+              >
+                <View style={styles.coordinateResultCopy}>
+                  <Text style={styles.resultName}>
+                    Use {typedCoordinates.latitude.toFixed(5)},{' '}
+                    {typedCoordinates.longitude.toFixed(5)}
+                  </Text>
+                  <Text style={styles.resultAddress}>
+                    {resolvingCoordinates
+                      ? 'Looking up a place name…'
+                      : 'Latitude, longitude'}
+                  </Text>
+                </View>
+                {resolvingCoordinates ? (
+                  <ActivityIndicator color={colors.teal} size="small" />
+                ) : null}
+              </Pressable>
+            </View>
+          ) : !geoapifyConfigured && query.trim().length > 0 ? (
+            <Text style={styles.coordinateHint}>
+              Enter latitude and longitude, for example 13.0382, 80.1565, or
+              paste a map link.
+            </Text>
+          ) : null}
 
           {suggestions.length > 0 ? (
             <View style={styles.results}>
@@ -231,8 +314,9 @@ export function DestinationSearch({
                 Free place search is not configured
               </Text>
               <Text style={styles.placesUnavailableBody}>
-                Add a free Geoapify key, use your current location, or choose
-                a destination on the map. The map itself needs no key.
+                Add a free Geoapify key, type latitude and longitude, use your
+                current location, or choose a destination on the map. The map
+                itself needs no key.
               </Text>
             </View>
           ) : null}
@@ -378,11 +462,6 @@ function createStyles(colors: AppColors) {
     justifyContent: 'center',
     backgroundColor: colors.teal,
   },
-  pinText: {
-    color: colors.white,
-    fontWeight: '800',
-    fontSize: 22,
-  },
   selectedCopy: {
     flex: 1,
     paddingHorizontal: 12,
@@ -509,6 +588,19 @@ function createStyles(colors: AppColors) {
     fontWeight: '800',
     lineHeight: 16,
     textAlign: 'center',
+  },
+  coordinateResult: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  coordinateResultCopy: {
+    flex: 1,
+  },
+  coordinateHint: {
+    color: colors.muted,
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: 8,
   },
   error: {
     color: colors.danger,

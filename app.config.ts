@@ -56,8 +56,33 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       'expo-notifications',
       {
         color: '#FCA311',
-        defaultChannel: 'arrival-alarm',
-        sounds: ['./assets/alarm.wav'],
+        defaultChannel: 'arrival-alarm-v2',
+        sounds: ['./assets/near_to_the_stop.wav'],
+      },
+    ],
+    // Android launcher shortcuts (long-press the app icon).
+    'expo-quick-actions',
+    [
+      'react-native-android-widget',
+      {
+        widgets: [
+          {
+            name: 'Commute',
+            label: 'WakeStop commute',
+            description: 'Start your AM or PM trip in one tap.',
+            // The plugin has no minResize* options, so these are also the
+            // smallest sizes the user can shrink the widget to.
+            minWidth: '180dp',
+            minHeight: '110dp',
+            // Default size on Android 12+; no max so any launcher grid works.
+            targetCellWidth: 4,
+            targetCellHeight: 2,
+            resizeMode: 'horizontal|vertical',
+            // Redraw every 30 minutes (the Android minimum) so the
+            // highlighted AM/PM leg follows the time of day.
+            updatePeriodMillis: 1_800_000,
+          },
+        ],
       },
     ],
     [

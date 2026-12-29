@@ -24,17 +24,24 @@ chosen radius.
 
 - Geoapify destination autocomplete with coordinates returned in one request
 - MapLibre maps using OpenFreeMap light and dark vector styles
-- Manual latitude/longitude and current-location fallbacks
+- Manual latitude/longitude entry in the search box (decimal, degrees/minutes/
+  seconds, or a pasted map link) and a current-location fallback
 - 300 m, 500 m, 1 km, and custom alarm radii
 - Foreground GPS updates with Haversine distance and live trip progress
 - Background location task with an Android foreground service
 - Distance-aware progress notification cadence (60/30/10 seconds)
-- Max-importance Android alarm channel with a bundled 29-second alarm sound
+- Max-importance Android alarm channel with a bundled "near to the stop" alarm sound
 - Time-sensitive iOS local notification with the same custom sound
 - Looping foreground alarm audio and vibration
 - Five-minute snooze and large dismiss control
 - Automatic background tracking shutdown on dismiss/stop
 - Saved stops in AsyncStorage with one-tap starts
+- AM/PM commutes: a morning and evening leg per saved commute, with the PM
+  leg reversed by default or set separately, and the current leg highlighted
+- Alarm rings only on entering the destination radius, so a trip started at
+  or near the destination never rings immediately
+- Android app shortcuts (long-press the icon) and a home-screen widget that
+  start the AM or PM trip in one tap
 - Local storage only; no account, server, analytics, or route history
 
 The optional Phase 4 ideas from the original plan (schedules, Directions route

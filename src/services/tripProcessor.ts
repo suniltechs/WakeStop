@@ -9,6 +9,7 @@ import {
   showProgressNotification,
 } from './notifications';
 import { getActiveTrip, setActiveTrip } from './storage';
+import { refreshCommuteWidget } from './widget';
 
 // A fix is ignored when its reported accuracy is worse than this multiple
 // of the alarm radius, so a noisy fix cannot trigger or block the alarm.
@@ -39,13 +40,14 @@ export async function processTripLocation(
   }
 
   const distance = haversineDistanceMeters(current, trip.destination);
-  const alarmState = resolveAlarmState(
-    trip.status,
-    distance,
-    trip.radiusMeters,
-    trip.snoozedUntil,
-    timestamp,
-  );
+  const alarmState = resolveAlarmState({
+    status: trip.status,
+    alarmArmed: trip.alarmArmed,
+    distanceMeters: distance,
+    radiusMeters: trip.radiusMeters,
+    snoozedUntil: trip.snoozedUntil,
+    now: timestamp,
+  });
   const progressInterval = progressNotificationIntervalMs(distance);
   const shouldUpdateProgress =
     allowProgressNotification &&
@@ -56,6 +58,7 @@ export async function processTripLocation(
   const nextTrip: ActiveTrip = {
     ...trip,
     status: alarmState.status,
+    alarmArmed: alarmState.alarmArmed,
     initialDistanceMeters: trip.initialDistanceMeters ?? distance,
     lastDistanceMeters: distance,
     lastLocation: current,
@@ -78,6 +81,16 @@ export async function processTripLocation(
     await showArrivalAlarm(nextTrip);
   } else if (shouldUpdateProgress) {
     await showProgressNotification(nextTrip);
+  }
+
+  // Redraw the widget when its state changes, and with the distance on the
+  // progress-notification cadence (60/30/10 s), never on every GPS fix.
+  if (
+    nextTrip.status !== trip.status ||
+    nextTrip.alarmArmed !== trip.alarmArmed ||
+    shouldUpdateProgress
+  ) {
+    void refreshCommuteWidget();
   }
 
   return nextTrip;

@@ -148,21 +148,6 @@ export function SettingsScreen({
             );
           })}
         </View>
-
-        <View style={styles.paletteCard}>
-          <Text style={styles.paletteTitle}>WakeStop palette</Text>
-          <View style={styles.swatches}>
-            <View style={[styles.swatch, { backgroundColor: '#FFFFFF' }]} />
-            <View style={[styles.swatch, { backgroundColor: '#E5E5E5' }]} />
-            <View style={[styles.swatch, { backgroundColor: '#FCA311' }]} />
-            <View style={[styles.swatch, { backgroundColor: '#14213D' }]} />
-            <View style={[styles.swatch, { backgroundColor: '#000000' }]} />
-          </View>
-          <Text style={styles.paletteBody}>
-            Both themes use the same five-color identity with adjusted
-            contrast for readability.
-          </Text>
-        </View>
       </ScrollView>
     </SafeAreaView>
   );
@@ -327,35 +312,6 @@ function createStyles(colors: AppColors) {
       height: 10,
       borderRadius: 5,
       backgroundColor: colors.orange,
-    },
-    paletteCard: {
-      borderRadius: 20,
-      backgroundColor: colors.gray,
-      padding: 17,
-      marginTop: 28,
-    },
-    paletteTitle: {
-      color: colors.ink,
-      fontSize: 14,
-      fontWeight: '900',
-    },
-    swatches: {
-      flexDirection: 'row',
-      gap: 8,
-      marginTop: 13,
-    },
-    swatch: {
-      flex: 1,
-      height: 34,
-      borderRadius: 10,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: colors.ink,
-    },
-    paletteBody: {
-      color: colors.muted,
-      fontSize: 11,
-      lineHeight: 17,
-      marginTop: 12,
     },
     pressed: {
       opacity: 0.72,

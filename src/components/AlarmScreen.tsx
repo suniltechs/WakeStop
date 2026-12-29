@@ -31,7 +31,7 @@ export function AlarmScreen({
   onSnooze,
   onDismiss,
 }: Props) {
-  const player = useAudioPlayer(require('../../assets/alarm.wav'));
+  const player = useAudioPlayer(require('../../assets/near_to_the_stop.wav'));
   const bellSwing = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {

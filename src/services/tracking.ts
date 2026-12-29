@@ -1,4 +1,5 @@
 import * as Location from 'expo-location';
+import { DeviceEventEmitter } from 'react-native';
 
 import {
   BACKGROUND_LOCATION_TASK,
@@ -11,6 +12,7 @@ import type {
 } from '../types';
 import { haversineDistanceMeters } from '../utils/distance';
 import { createId } from '../utils/id';
+import { initialAlarmArmed } from '../utils/tripStatus';
 import {
   dismissTripNotifications,
   requestNotificationPermission,
@@ -19,7 +21,13 @@ import {
   clearActiveTrip,
   getActiveTrip,
   setActiveTrip,
+  setWidgetStopConfirmTripId,
 } from './storage';
+import { refreshCommuteWidget } from './widget';
+
+// Emitted whenever a trip stops. Stops from the widget run outside the app's
+// UI, so the app listens to close a ringing alarm screen and its sound.
+export const TRIP_STOPPED_EVENT = 'wakestop:trip-stopped';
 
 export type TripStartResult = {
   trip: ActiveTrip;
@@ -51,6 +59,7 @@ export async function requestTripPermissions(): Promise<{
 export async function startTrip(
   destination: Destination,
   radiusMeters: number,
+  origin: Destination | null = null,
 ): Promise<TripStartResult> {
   const permissions = await requestTripPermissions();
   if (!permissions.foreground) {
@@ -72,13 +81,17 @@ export async function startTrip(
     longitude: position.coords.longitude,
   };
   const initialDistanceMeters = haversineDistanceMeters(current, destination);
+  // Starting inside the radius must not ring; arm once the user has left.
+  const alarmArmed = initialAlarmArmed(initialDistanceMeters, radiusMeters);
   const now = Date.now();
   const trip: ActiveTrip = {
     id: createId('trip'),
     destination,
+    origin,
     radiusMeters,
     startedAt: now,
     status: 'tracking',
+    alarmArmed,
     initialDistanceMeters,
     lastDistanceMeters: initialDistanceMeters,
     lastLocation: current,
@@ -91,6 +104,7 @@ export async function startTrip(
   };
 
   await setActiveTrip(trip);
+  void refreshCommuteWidget();
 
   if (permissions.background) {
     await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
@@ -104,7 +118,9 @@ export async function startTrip(
       showsBackgroundLocationIndicator: true,
       foregroundService: {
         notificationTitle: 'WakeStop trip is armed',
-        notificationBody: `Tracking your distance to ${destination.name}.`,
+        notificationBody: alarmArmed
+          ? `Tracking your distance to ${destination.name}.`
+          : `Waiting to leave the ${destination.name} area before arming.`,
         notificationColor: '#14213D',
         killServiceOnDestroy: false,
       },
@@ -131,6 +147,9 @@ export async function stopTrip(): Promise<void> {
 
   await dismissTripNotifications(trip?.id);
   await clearActiveTrip();
+  await setWidgetStopConfirmTripId(null);
+  DeviceEventEmitter.emit(TRIP_STOPPED_EVENT);
+  void refreshCommuteWidget();
 }
 
 export async function snoozeTrip(): Promise<ActiveTrip | null> {
@@ -145,5 +164,6 @@ export async function snoozeTrip(): Promise<ActiveTrip | null> {
   };
   await dismissTripNotifications(trip.id);
   await setActiveTrip(nextTrip);
+  void refreshCommuteWidget();
   return nextTrip;
 }

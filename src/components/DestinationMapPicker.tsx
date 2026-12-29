@@ -326,7 +326,6 @@ export function DestinationMapPicker({
             scaleBar={false}
             style={styles.map}
             touchPitch={false}
-            touchRotate={false}
             onPress={handleMapPress}
           >
             <Camera

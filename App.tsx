@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   AppState,
+  DeviceEventEmitter,
   Image,
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,6 +14,7 @@ import {
 import * as Location from 'expo-location';
 import * as Notifications from 'expo-notifications';
 import { StatusBar } from 'expo-status-bar';
+import { MaterialIcons } from '@react-native-vector-icons/material-icons/static';
 import { SimpleLineIcons } from '@react-native-vector-icons/simple-line-icons/static';
 import {
   SafeAreaProvider,
@@ -24,6 +27,7 @@ import {
   BottomNavigation,
 } from './src/components/BottomNavigation';
 import { BusMarkerIcon } from './src/components/BusMarkerIcon';
+import { CommuteEditor } from './src/components/CommuteEditor';
 import { DestinationMapPicker } from './src/components/DestinationMapPicker';
 import { DestinationSearch } from './src/components/DestinationSearch';
 import { IntroScreen } from './src/components/IntroScreen';
@@ -45,18 +49,29 @@ import {
   showArrivalAlarm,
 } from './src/services/notifications';
 import {
+  addShortcutListener,
+  hasInitialShortcutAction,
+  refreshCommuteShortcuts,
+  takeInitialShortcutUrl,
+} from './src/services/shortcuts';
+import {
   addSavedRoute,
   getActiveTrip,
+  getLastLaunch,
   getSavedRoutes,
   removeSavedRoute,
   setAlarmTestResult,
+  setLastLaunch,
+  upsertSavedRoute,
 } from './src/services/storage';
 import {
   snoozeTrip,
   startTrip,
   stopTrip,
+  TRIP_STOPPED_EVENT,
 } from './src/services/tracking';
 import { processTripLocation } from './src/services/tripProcessor';
+import { refreshCommuteWidget } from './src/services/widget';
 import type { AppColors } from './src/theme';
 import {
   AppThemeProvider,
@@ -64,18 +79,42 @@ import {
 } from './src/themeContext';
 import type {
   ActiveTrip,
+  CommuteLegs,
+  CommutePeriod,
   Coordinates,
   Destination,
   LocationReading,
   SavedRoute,
 } from './src/types';
 import {
+  buildCommuteRoute,
+  getCommuteLegs,
+  legEndpointsAreDistinct,
+  periodLabel,
+  pickCurrentLeg,
+} from './src/utils/commute';
+import {
   formatDistance,
   tripProgress,
 } from './src/utils/distance';
 import { createId } from './src/utils/id';
+import {
+  isPossibleReplay,
+  type LaunchAction,
+  parseLaunchUrl,
+} from './src/utils/launchAction';
+import { alarmRearmDistanceMeters } from './src/utils/tripStatus';
 
 const TEST_ALARM_ID_PREFIX = 'test-alarm';
+
+type MapPickerTarget = 'destination' | 'origin';
+
+// The commute editor is closed, creating a new commute, or editing one.
+type EditorState = null | { route: SavedRoute | null };
+
+// `confirm` is set when a cold-start link may be Android replaying an old
+// tap, so the trip is only started after the user confirms.
+type PendingLaunch = { action: LaunchAction; confirm: boolean };
 
 export default function App() {
   return (
@@ -90,18 +129,28 @@ function WakeStopApp() {
   const styles = useMemo(() => createStyles(colors), [colors]);
   const [trip, setTrip] = useState<ActiveTrip | null>(null);
   const [testAlarmTrip, setTestAlarmTrip] = useState<ActiveTrip | null>(null);
-  const [introComplete, setIntroComplete] = useState(false);
   const [activeTab, setActiveTab] = useState<AppTab>('home');
-  const [mapPickerVisible, setMapPickerVisible] = useState(false);
+  const [mapPickerTarget, setMapPickerTarget] =
+    useState<MapPickerTarget | null>(null);
   const [reliabilityVisible, setReliabilityVisible] = useState(false);
   const [routes, setRoutes] = useState<SavedRoute[]>([]);
   const [destination, setDestination] = useState<Destination | null>(null);
+  const [routeOrigin, setRouteOrigin] = useState<Destination | null>(null);
   const [radiusMeters, setRadiusMeters] = useState(DEFAULT_RADIUS_METERS);
   const [origin, setOrigin] = useState<Coordinates | undefined>();
   const [backgroundEnabled, setBackgroundEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [editor, setEditor] = useState<EditorState>(null);
+  // A widget or shortcut tap waiting for startup to finish.
+  const [pendingLaunch, setPendingLaunch] = useState<PendingLaunch | null>(
+    null,
+  );
+  // Launches from the widget or a shortcut skip the intro animation.
+  const [introComplete, setIntroComplete] = useState(() =>
+    hasInitialShortcutAction(),
+  );
 
   const refreshTrip = useCallback(async () => {
     const [storedTrip, isBackgroundTracking] = await Promise.all([
@@ -118,17 +167,20 @@ function WakeStopApp() {
     setIntroComplete(true);
   }, []);
 
-  const handleOpenMapPicker = useCallback(() => {
-    if (trip) {
-      setActiveTab('home');
-      Alert.alert(
-        'Trip already active',
-        'Stop the current trip before choosing a new destination.',
-      );
-      return;
-    }
-    setMapPickerVisible(true);
-  }, [trip]);
+  const handleOpenMapPicker = useCallback(
+    (target: MapPickerTarget = 'destination') => {
+      if (trip) {
+        setActiveTab('home');
+        Alert.alert(
+          'Trip already active',
+          'Stop the current trip before choosing a new destination.',
+        );
+        return;
+      }
+      setMapPickerTarget(target);
+    },
+    [trip],
+  );
 
   const handleNotificationResponse = useCallback(
     async (response: Notifications.NotificationResponse) => {
@@ -310,9 +362,191 @@ function WakeStopApp() {
     };
   }, [backgroundEnabled, refreshTrip, trip?.id, trip?.status]);
 
+  // Refresh the last known position so Saved stops can suggest the leg that
+  // starts where the user is. Never prompts for permission.
+  useEffect(() => {
+    if (activeTab !== 'saved' || trip) return;
+
+    let active = true;
+    void Location.getForegroundPermissionsAsync()
+      .then(async (permission) => {
+        if (!permission.granted) return;
+        const lastKnown = await Location.getLastKnownPositionAsync({
+          maxAge: 10 * 60 * 1000,
+          requiredAccuracy: 2_000,
+        });
+        if (lastKnown && active) {
+          setOrigin({
+            latitude: lastKnown.coords.latitude,
+            longitude: lastKnown.coords.longitude,
+          });
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [activeTab, trip]);
+
+  // A trip stopped from the widget runs outside this component; reload so a
+  // ringing alarm screen closes and its looping sound stops.
+  useEffect(() => {
+    const subscription = DeviceEventEmitter.addListener(
+      TRIP_STOPPED_EVENT,
+      () => void refreshTrip(),
+    );
+    return () => subscription.remove();
+  }, [refreshTrip]);
+
+  // Widget taps arrive as wakestop:// links; app-icon shortcuts arrive as
+  // quick actions. Both are queued until startup has loaded routes and trip.
+  useEffect(() => {
+    let active = true;
+    const queue = (action: LaunchAction, confirm = false) => {
+      setIntroComplete(true);
+      setPendingLaunch({ action, confirm });
+    };
+
+    // Cold-start links can be replays, so remember them and confirm repeats.
+    const queueInitialLaunch = async () => {
+      const url = takeInitialShortcutUrl() ?? (await Linking.getInitialURL());
+      const action = parseLaunchUrl(url);
+      if (!url || !action || !active) return;
+
+      const now = Date.now();
+      const last = await getLastLaunch().catch(() => null);
+      await setLastLaunch({ url, at: now }).catch(() => undefined);
+      if (active) queue(action, isPossibleReplay(url, last, now));
+    };
+    void queueInitialLaunch().catch(() => undefined);
+
+    // Taps while the app is running are always new.
+    const linkSubscription = Linking.addEventListener('url', ({ url }) => {
+      const action = parseLaunchUrl(url);
+      if (action) queue(action);
+    });
+    const shortcutSubscription = addShortcutListener((action) =>
+      queue(action),
+    );
+
+    return () => {
+      active = false;
+      linkSubscription.remove();
+      shortcutSubscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!ready || busy || !pendingLaunch) return;
+    const launch = pendingLaunch;
+    setPendingLaunch(null);
+    void handleLaunchAction(launch);
+  }, [busy, pendingLaunch, ready]);
+
+  // Keep app-icon shortcuts and the home-screen widget in step with saved
+  // commutes; re-order shortcuts by time of day when the app is reopened.
+  useEffect(() => {
+    if (!ready) return;
+    void refreshCommuteShortcuts(routes);
+    void refreshCommuteWidget();
+
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void refreshCommuteShortcuts(routes);
+    });
+    return () => subscription.remove();
+  }, [ready, routes]);
+
+  const handleLaunchAction = async ({ action, confirm }: PendingLaunch) => {
+    setEditor(null);
+    setMapPickerTarget(null);
+
+    // Read fresh state: the trip may have changed while the app was closed.
+    const [currentTrip, storedRoutes] = await Promise.all([
+      getActiveTrip(),
+      getSavedRoutes(),
+    ]);
+    setTrip(currentTrip);
+    setRoutes(storedRoutes);
+
+    if (action.kind === 'open-saved') {
+      setActiveTab(currentTrip ? 'home' : 'saved');
+      return;
+    }
+
+    const route = storedRoutes.find(
+      (candidate) => candidate.id === action.routeId,
+    );
+    const legs = route ? getCommuteLegs(route) : null;
+    if (!route || !legs) {
+      setActiveTab('saved');
+      Alert.alert(
+        'Commute not found',
+        'It may have been removed. Choose a trip from Saved stops.',
+      );
+      return;
+    }
+
+    const leg = legs[action.period];
+    if (currentTrip) {
+      setActiveTab('home');
+      const sameLeg =
+        currentTrip.destination.placeId === leg.to.placeId &&
+        (currentTrip.origin?.placeId ?? null) === leg.from.placeId;
+      if (currentTrip.status === 'ringing' || sameLeg) return;
+
+      // Never replace a running trip without asking.
+      Alert.alert(
+        `Stop the trip to ${currentTrip.destination.name}?`,
+        `Start the ${periodLabel(action.period)} trip to ${leg.to.name} instead.`,
+        [
+          { text: 'Keep current', style: 'cancel' },
+          {
+            text: 'Start new trip',
+            onPress: () =>
+              void handleRestartTrip(leg.to, route.radiusMeters, leg.from),
+          },
+        ],
+      );
+      return;
+    }
+
+    if (confirm) {
+      setActiveTab('saved');
+      Alert.alert(
+        `Start the ${periodLabel(action.period)} trip?`,
+        `${leg.from.name} → ${leg.to.name}`,
+        [
+          { text: 'Not now', style: 'cancel' },
+          {
+            text: 'Start trip',
+            onPress: () =>
+              void handleStart(leg.to, route.radiusMeters, leg.from),
+          },
+        ],
+      );
+      return;
+    }
+
+    await handleStart(leg.to, route.radiusMeters, leg.from);
+  };
+
+  const handleStartLeg = (route: SavedRoute, period: CommutePeriod) => {
+    const legs = getCommuteLegs(route);
+    if (!legs) return;
+    void handleStart(legs[period].to, route.radiusMeters, legs[period].from);
+  };
+
+  const handleSaveCommute = async (route: SavedRoute) => {
+    const updatedRoutes = await upsertSavedRoute(route);
+    setRoutes(updatedRoutes);
+    setEditor(null);
+  };
+
   const handleStart = async (
     selectedDestination = destination,
     selectedRadius = radiusMeters,
+    selectedOrigin = routeOrigin,
   ) => {
     if (!selectedDestination) {
       Alert.alert('Choose a destination', 'Search for a stop or enter coordinates.');
@@ -325,12 +559,44 @@ function WakeStopApp() {
     setBusy(true);
     setNotice(null);
     try {
-      const result = await startTrip(selectedDestination, selectedRadius);
+      const result = await startTrip(
+        selectedDestination,
+        selectedRadius,
+        selectedOrigin,
+      );
       setTrip(result.trip);
       setActiveTab('home');
       setBackgroundEnabled(result.backgroundEnabled);
       setDestination(selectedDestination);
+      setRouteOrigin(selectedOrigin);
       setRadiusMeters(selectedRadius);
+
+      // Starting inside the destination radius usually means the wrong leg.
+      if (
+        !result.trip.alarmArmed &&
+        selectedOrigin &&
+        legEndpointsAreDistinct(
+          { from: selectedOrigin, to: selectedDestination },
+          selectedRadius,
+        )
+      ) {
+        Alert.alert(
+          `You're already near ${selectedDestination.name}`,
+          `Switch to ${selectedDestination.name} → ${selectedOrigin.name}?`,
+          [
+            { text: 'Keep', style: 'cancel' },
+            {
+              text: 'Switch',
+              onPress: () =>
+                void handleRestartTrip(
+                  selectedOrigin,
+                  selectedRadius,
+                  selectedDestination,
+                ),
+            },
+          ],
+        );
+      }
 
       if (!result.backgroundEnabled) {
         setNotice(
@@ -349,6 +615,28 @@ function WakeStopApp() {
     } finally {
       setBusy(false);
     }
+  };
+
+  // Stops the current trip, then starts another one.
+  const handleRestartTrip = async (
+    nextDestination: Destination,
+    nextRadius: number,
+    nextOrigin: Destination,
+  ) => {
+    setBusy(true);
+    try {
+      await stopTrip();
+      setTrip(null);
+    } catch (caught) {
+      Alert.alert(
+        'Could not stop the current trip',
+        caught instanceof Error ? caught.message : 'Please try again.',
+      );
+      return;
+    } finally {
+      setBusy(false);
+    }
+    await handleStart(nextDestination, nextRadius, nextOrigin);
   };
 
   const handleStop = async () => {
@@ -380,16 +668,48 @@ function WakeStopApp() {
 
   const handleSave = async () => {
     if (!destination) return;
-    const route: SavedRoute = {
-      id: createId('route'),
-      label: destination.name,
-      destination,
-      radiusMeters,
-      createdAt: Date.now(),
-    };
+    if (
+      routeOrigin &&
+      !legEndpointsAreDistinct(
+        { from: routeOrigin, to: destination },
+        radiusMeters,
+      )
+    ) {
+      Alert.alert(
+        'Starting point is too close',
+        `Choose a starting point more than ${formatDistance(
+          alarmRearmDistanceMeters(radiusMeters),
+        )} from ${destination.name}, or clear it to save a one-way stop.`,
+      );
+      return;
+    }
+    // With a starting point this saves an AM/PM commute, PM as the reverse.
+    const route: SavedRoute = routeOrigin
+      ? buildCommuteRoute({
+          id: createId('route'),
+          legs: {
+            am: { from: routeOrigin, to: destination },
+            pm: { from: destination, to: routeOrigin },
+            pmIsReverse: true,
+          },
+          radiusMeters,
+          favorite: false,
+          createdAt: Date.now(),
+        })
+      : {
+          id: createId('route'),
+          label: destination.name,
+          destination,
+          radiusMeters,
+          createdAt: Date.now(),
+        };
     const updatedRoutes = await addSavedRoute(route);
     setRoutes(updatedRoutes);
-    setNotice(`${route.label} saved for one-tap starts.`);
+    setNotice(
+      routeOrigin
+        ? `${route.label} saved. Start the AM or PM trip from Saved stops.`
+        : `${route.label} saved for one-tap starts.`,
+    );
   };
 
   const handleRemoveRoute = (route: SavedRoute) => {
@@ -431,6 +751,7 @@ function WakeStopApp() {
         radiusMeters: DEFAULT_RADIUS_METERS,
         startedAt: now,
         status: 'ringing',
+        alarmArmed: true,
         initialDistanceMeters: 250,
         lastDistanceMeters: 250,
         lastLocation: null,
@@ -540,13 +861,16 @@ function WakeStopApp() {
               notice={notice}
               origin={origin}
               radiusMeters={radiusMeters}
+              routeOrigin={routeOrigin}
               onDestinationChange={setDestination}
               onRadiusChange={setRadiusMeters}
+              onRouteOriginChange={setRouteOrigin}
               onSave={() => void handleSave()}
               onStart={() => void handleStart()}
               onTestAlarm={() => void handleTestAlarm()}
               onWatchIntro={() => setIntroComplete(false)}
-              onOpenMap={handleOpenMapPicker}
+              onOpenMap={() => handleOpenMapPicker('destination')}
+              onOpenOriginMap={() => handleOpenMapPicker('origin')}
               onOpenSettings={() => setActiveTab('settings')}
               onOpenReliability={() => setReliabilityVisible(true)}
             />
@@ -554,12 +878,16 @@ function WakeStopApp() {
         ) : activeTab === 'saved' ? (
           <SavedStopsScreen
             busy={busy}
+            currentLocation={origin}
             routes={routes}
             tripActive={Boolean(trip)}
             onCreateAlarm={() => setActiveTab('home')}
+            onEditCommute={(route) => setEditor({ route })}
+            onNewCommute={() => setEditor({ route: null })}
             onRemoveRoute={handleRemoveRoute}
-            onStart={(route) =>
-              void handleStart(route.destination, route.radiusMeters)
+            onStartLeg={handleStartLeg}
+            onStartStop={(route) =>
+              void handleStart(route.destination, route.radiusMeters, null)
             }
           />
         ) : (
@@ -574,17 +902,27 @@ function WakeStopApp() {
         />
       </View>
       <DestinationMapPicker
-        destination={destination}
+        destination={mapPickerTarget === 'origin' ? routeOrigin : destination}
         origin={origin}
         radiusMeters={radiusMeters}
-        visible={mapPickerVisible}
-        onCancel={() => setMapPickerVisible(false)}
-        onConfirm={(selectedDestination, selectedRadius) => {
-          setDestination(selectedDestination);
+        visible={mapPickerTarget !== null}
+        onCancel={() => setMapPickerTarget(null)}
+        onConfirm={(selectedPlace, selectedRadius) => {
+          // One radius applies to both ends of a two-way route.
+          if (mapPickerTarget === 'origin') setRouteOrigin(selectedPlace);
+          else setDestination(selectedPlace);
           setRadiusMeters(selectedRadius);
-          setMapPickerVisible(false);
+          setMapPickerTarget(null);
           setActiveTab('home');
         }}
+      />
+      <CommuteEditor
+        currentLocation={origin}
+        defaultRadiusMeters={radiusMeters}
+        route={editor?.route ?? null}
+        visible={editor !== null}
+        onCancel={() => setEditor(null)}
+        onSave={(route) => void handleSaveCommute(route)}
       />
       <ReliabilityCenterModal
         visible={reliabilityVisible}
@@ -604,13 +942,16 @@ type SetupScreenProps = {
   notice: string | null;
   origin?: Coordinates;
   radiusMeters: number;
+  routeOrigin: Destination | null;
   onDestinationChange: (destination: Destination | null) => void;
   onRadiusChange: (radiusMeters: number) => void;
+  onRouteOriginChange: (origin: Destination | null) => void;
   onSave: () => void;
   onStart: () => void;
   onTestAlarm: () => void;
   onWatchIntro: () => void;
   onOpenMap: () => void;
+  onOpenOriginMap: () => void;
   onOpenSettings: () => void;
   onOpenReliability: () => void;
 };
@@ -621,13 +962,16 @@ function SetupScreen({
   notice,
   origin,
   radiusMeters,
+  routeOrigin,
   onDestinationChange,
   onRadiusChange,
+  onRouteOriginChange,
   onSave,
   onStart,
   onTestAlarm,
   onWatchIntro,
   onOpenMap,
+  onOpenOriginMap,
   onOpenSettings,
   onOpenReliability,
 }: SetupScreenProps) {
@@ -705,6 +1049,20 @@ function SetupScreen({
         {destination ? (
           <>
             <View style={styles.sectionGap} />
+            <SectionLabel number="3" title="Starting point (optional)" />
+            <DestinationSearch
+              origin={origin}
+              placeholder="Search where you board or lat, lng"
+              value={routeOrigin}
+              onChange={onRouteOriginChange}
+              onOpenMap={onOpenOriginMap}
+            />
+            <Text style={styles.helper}>
+              Add where you usually board to save a two-way commute. The return
+              trip is then one tap away.
+            </Text>
+
+            <View style={styles.sectionGap} />
             <TripMap
               currentLocation={origin}
               destination={destination}
@@ -712,7 +1070,11 @@ function SetupScreen({
               onPress={onOpenMap}
             />
             <Pressable style={styles.saveButton} onPress={onSave}>
-              <Text style={styles.saveButtonText}>＋ Save for one-tap start</Text>
+              <Text style={styles.saveButtonText}>
+                {routeOrigin
+                  ? '＋ Save two-way commute'
+                  : '＋ Save for one-tap start'}
+              </Text>
             </Pressable>
           </>
         ) : null}
@@ -812,20 +1174,28 @@ function SetupScreen({
 
 type SavedStopsScreenProps = {
   busy: boolean;
+  currentLocation?: Coordinates;
   routes: SavedRoute[];
   tripActive: boolean;
   onCreateAlarm: () => void;
+  onEditCommute: (route: SavedRoute) => void;
+  onNewCommute: () => void;
   onRemoveRoute: (route: SavedRoute) => void;
-  onStart: (route: SavedRoute) => void;
+  onStartLeg: (route: SavedRoute, period: CommutePeriod) => void;
+  onStartStop: (route: SavedRoute) => void;
 };
 
 function SavedStopsScreen({
   busy,
+  currentLocation,
   routes,
   tripActive,
   onCreateAlarm,
+  onEditCommute,
+  onNewCommute,
   onRemoveRoute,
-  onStart,
+  onStartLeg,
+  onStartStop,
 }: SavedStopsScreenProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -866,58 +1236,84 @@ function SavedStopsScreen({
           </Pressable>
         ) : null}
 
+        <Pressable
+          accessibilityRole="button"
+          style={({ pressed }) => [
+            styles.newCommuteButton,
+            pressed && styles.buttonPressed,
+          ]}
+          onPress={onNewCommute}
+        >
+          <Text style={styles.newCommuteButtonText}>＋ New AM/PM commute</Text>
+        </Pressable>
+
         {routes.length > 0 ? (
           <View style={styles.savedList}>
-            {routes.map((route) => (
-              <View key={route.id} style={styles.routeCard}>
-                <Pressable
-                  accessibilityHint={
-                    tripActive
-                      ? 'Stop the active trip before starting this saved stop'
-                      : `Starts an alarm for ${route.label}`
-                  }
-                  accessibilityRole="button"
-                  disabled={busy || tripActive}
-                  style={({ pressed }) => [
-                    styles.routeStart,
-                    (busy || tripActive) && styles.savedRouteDisabled,
-                    pressed && !busy && !tripActive && styles.buttonPressed,
-                  ]}
-                  onPress={() => onStart(route)}
-                >
-                  <View style={styles.routeIcon}>
-                    <Text style={styles.routeIconText}>⌖</Text>
-                  </View>
-                  <View style={styles.routeCopy}>
-                    <Text style={styles.routeName}>{route.label}</Text>
-                    <Text
-                      numberOfLines={1}
-                      style={styles.routeAddress}
-                    >
-                      {route.destination.address}
+            {routes.map((route) => {
+              const legs = getCommuteLegs(route);
+              return legs ? (
+                <CommuteCard
+                  key={route.id}
+                  busy={busy}
+                  currentLocation={currentLocation}
+                  legs={legs}
+                  route={route}
+                  tripActive={tripActive}
+                  onEdit={() => onEditCommute(route)}
+                  onRemove={() => onRemoveRoute(route)}
+                  onStart={(period) => onStartLeg(route, period)}
+                />
+              ) : (
+                <View key={route.id} style={styles.routeCard}>
+                  <Pressable
+                    accessibilityHint={
+                      tripActive
+                        ? 'Stop the active trip before starting this saved stop'
+                        : `Starts an alarm for ${route.label}`
+                    }
+                    accessibilityRole="button"
+                    disabled={busy || tripActive}
+                    style={({ pressed }) => [
+                      styles.routeStart,
+                      (busy || tripActive) && styles.savedRouteDisabled,
+                      pressed && !busy && !tripActive && styles.buttonPressed,
+                    ]}
+                    onPress={() => onStartStop(route)}
+                  >
+                    <View style={styles.routeIcon}>
+                      <Text style={styles.routeIconText}>⌖</Text>
+                    </View>
+                    <View style={styles.routeCopy}>
+                      <Text style={styles.routeName}>{route.label}</Text>
+                      <Text
+                        numberOfLines={1}
+                        style={styles.routeAddress}
+                      >
+                        {route.destination.address}
+                      </Text>
+                      <Text style={styles.routeMeta}>
+                        Alarm at {formatDistance(route.radiusMeters)}
+                      </Text>
+                    </View>
+                    <Text style={styles.routeArrow}>
+                      {tripActive ? 'Active' : 'Start →'}
                     </Text>
-                    <Text style={styles.routeMeta}>
-                      Alarm at {formatDistance(route.radiusMeters)}
-                    </Text>
-                  </View>
-                  <Text style={styles.routeArrow}>
-                    {tripActive ? 'Active' : 'Start →'}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityLabel={`Remove ${route.label}`}
-                  accessibilityRole="button"
-                  hitSlop={12}
-                  style={({ pressed }) => [
-                    styles.removeButton,
-                    pressed && styles.buttonPressed,
-                  ]}
-                  onPress={() => onRemoveRoute(route)}
-                >
-                  <Text style={styles.removeText}>×</Text>
-                </Pressable>
-              </View>
-            ))}
+                  </Pressable>
+                  <Pressable
+                    accessibilityLabel={`Remove ${route.label}`}
+                    accessibilityRole="button"
+                    hitSlop={12}
+                    style={({ pressed }) => [
+                      styles.removeButton,
+                      pressed && styles.buttonPressed,
+                    ]}
+                    onPress={() => onRemoveRoute(route)}
+                  >
+                    <Text style={styles.removeText}>×</Text>
+                  </Pressable>
+                </View>
+              );
+            })}
           </View>
         ) : (
           <View style={styles.emptySavedCard}>
@@ -946,6 +1342,128 @@ function SavedStopsScreen({
         )}
       </ScrollView>
     </SafeAreaView>
+  );
+}
+
+type CommuteCardProps = {
+  busy: boolean;
+  currentLocation?: Coordinates;
+  legs: CommuteLegs;
+  route: SavedRoute;
+  tripActive: boolean;
+  onEdit: () => void;
+  onRemove: () => void;
+  onStart: (period: CommutePeriod) => void;
+};
+
+function CommuteCard({
+  busy,
+  currentLocation,
+  legs,
+  route,
+  tripActive,
+  onEdit,
+  onRemove,
+  onStart,
+}: CommuteCardProps) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+  const disabled = busy || tripActive;
+  const suggestion = pickCurrentLeg(
+    legs,
+    route.radiusMeters,
+    new Date(),
+    currentLocation,
+  );
+
+  return (
+    <View style={styles.twoWayCard}>
+      <View style={styles.twoWayHeader}>
+        <View style={styles.routeIcon}>
+          <Text style={styles.routeIconText}>⇄</Text>
+        </View>
+        <View style={styles.routeCopy}>
+          <Text style={styles.routeName}>{route.label}</Text>
+          <Text style={styles.routeMeta}>
+            Alarm at {formatDistance(route.radiusMeters)}
+            {route.favorite ? ' · ★ On widget' : ''}
+          </Text>
+        </View>
+        <Pressable
+          accessibilityLabel={`Edit ${route.label}`}
+          accessibilityRole="button"
+          hitSlop={12}
+          style={({ pressed }) => [
+            styles.editButton,
+            pressed && styles.buttonPressed,
+          ]}
+          onPress={onEdit}
+        >
+          <MaterialIcons color={colors.ink} name="edit" size={24} />
+        </Pressable>
+        <Pressable
+          accessibilityLabel={`Remove ${route.label}`}
+          accessibilityRole="button"
+          hitSlop={12}
+          style={({ pressed }) => [
+            styles.removeButton,
+            pressed && styles.buttonPressed,
+          ]}
+          onPress={onRemove}
+        >
+          <Text style={styles.removeText}>×</Text>
+        </Pressable>
+      </View>
+
+      {(['am', 'pm'] as const).map((period) => {
+        const { from, to } = legs[period];
+        const suggested = !disabled && suggestion.period === period;
+        return (
+          <Pressable
+            key={period}
+            accessibilityHint={
+              tripActive
+                ? 'Stop the active trip before starting this saved stop'
+                : `Starts an alarm that rings near ${to.name}`
+            }
+            accessibilityLabel={`${periodLabel(period)} trip, ${from.name} to ${to.name}`}
+            accessibilityRole="button"
+            disabled={disabled}
+            style={({ pressed }) => [
+              styles.directionButton,
+              suggested && styles.directionButtonSuggested,
+              disabled && styles.savedRouteDisabled,
+              pressed && !disabled && styles.buttonPressed,
+            ]}
+            onPress={() => onStart(period)}
+          >
+            <Text
+              style={[
+                styles.periodBadge,
+                suggested && styles.periodBadgeSuggested,
+              ]}
+            >
+              {periodLabel(period)}
+            </Text>
+            <View style={styles.routeCopy}>
+              <Text numberOfLines={1} style={styles.directionText}>
+                {from.name} → {to.name}
+              </Text>
+              {suggested ? (
+                <Text style={styles.directionHint}>
+                  {suggestion.reason === 'location'
+                    ? `Suggested · you're near ${from.name}`
+                    : 'Now'}
+                </Text>
+              ) : null}
+            </View>
+            <Text style={styles.routeArrow}>
+              {tripActive ? 'Active' : 'Start →'}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
   );
 }
 
@@ -999,6 +1517,7 @@ function ActiveTripScreen({
         : 0,
     [now, trip.snoozedUntil],
   );
+  const waiting = !trip.alarmArmed && trip.status === 'tracking';
   const snoozeMinutes = Math.floor(snoozeSeconds / 60);
   const snoozeRemainder = String(snoozeSeconds % 60).padStart(2, '0');
 
@@ -1011,7 +1530,11 @@ function ActiveTripScreen({
         <View style={styles.activeHeader}>
           <View>
             <Text style={styles.activeBrand}>WakeStop</Text>
-            <Text style={styles.activeSubtitle}>Trip in progress</Text>
+            <Text style={styles.activeSubtitle}>
+              {trip.origin
+                ? `${trip.origin.name} → ${trip.destination.name}`
+                : 'Trip in progress'}
+            </Text>
           </View>
           <Pressable
             accessibilityLabel="Open settings"
@@ -1030,10 +1553,16 @@ function ActiveTripScreen({
               size={24}
             />
           </Pressable>
-          <View style={styles.armedPill}>
-            <View style={styles.armedDot} />
-            <Text style={styles.armedText}>
-              {trip.status === 'snoozed' ? 'SNOOZED' : 'ARMED'}
+          <View
+            style={[styles.armedPill, waiting && styles.waitingPill]}
+          >
+            <View style={[styles.armedDot, waiting && styles.waitingDot]} />
+            <Text style={[styles.armedText, waiting && styles.waitingText]}>
+              {trip.status === 'snoozed'
+                ? 'SNOOZED'
+                : waiting
+                  ? 'WAITING'
+                  : 'ARMED'}
             </Text>
           </View>
         </View>
@@ -1055,9 +1584,25 @@ function ActiveTripScreen({
             />
           </View>
           <Text style={styles.radiusCopy}>
-            Alarm triggers inside {formatDistance(trip.radiusMeters)}
+            {waiting
+              ? `Alarm arms after you leave, then rings inside ${formatDistance(trip.radiusMeters)}`
+              : `Alarm triggers inside ${formatDistance(trip.radiusMeters)}`}
           </Text>
         </View>
+
+        {waiting ? (
+          <View style={styles.waitingCard}>
+            <Text style={styles.waitingCardTitle}>
+              Waiting to leave the {trip.destination.name} area
+            </Text>
+            <Text style={styles.waitingCardBody}>
+              You started inside the alarm radius, so it will not ring here.
+              The alarm arms once you are more than{' '}
+              {formatDistance(alarmRearmDistanceMeters(trip.radiusMeters))}{' '}
+              away, and rings when you come back.
+            </Text>
+          </View>
+        ) : null}
 
         {trip.status === 'snoozed' ? (
           <View style={styles.snoozeCard}>
@@ -1517,6 +2062,82 @@ function createStyles(colors: AppColors) {
   savedRouteDisabled: {
     opacity: 0.48,
   },
+  twoWayCard: {
+    borderRadius: 17,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    padding: 12,
+    paddingRight: 14,
+    marginBottom: 9,
+    gap: 8,
+  },
+  twoWayHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  directionButton: {
+    minHeight: 52,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.background,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 8,
+    paddingLeft: 12,
+    paddingRight: 12,
+  },
+  periodBadge: {
+    overflow: 'hidden',
+    borderRadius: 8,
+    backgroundColor: colors.gray,
+    color: colors.ink,
+    fontSize: 12,
+    fontWeight: '900',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  periodBadgeSuggested: {
+    backgroundColor: colors.orange,
+    color: colors.black,
+  },
+  editButton: {
+    minWidth: 38,
+    minHeight: 52,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  newCommuteButton: {
+    minHeight: 50,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: colors.orange,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 14,
+  },
+  newCommuteButtonText: {
+    color: colors.ink,
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  directionButtonSuggested: {
+    borderColor: colors.orange,
+    backgroundColor: colors.orangeSoft,
+  },
+  directionText: {
+    color: colors.ink,
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  directionHint: {
+    color: colors.orangeDark,
+    fontSize: 11,
+    fontWeight: '700',
+    marginTop: 3,
+  },
   removeButton: {
     minWidth: 38,
     minHeight: 52,
@@ -1682,6 +2303,34 @@ function createStyles(colors: AppColors) {
     fontSize: 11,
     fontWeight: '900',
     letterSpacing: 1.1,
+  },
+  waitingPill: {
+    backgroundColor: colors.orangeSoft,
+  },
+  waitingDot: {
+    backgroundColor: colors.orange,
+  },
+  waitingText: {
+    color: colors.orangeDark,
+  },
+  waitingCard: {
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: colors.orange,
+    backgroundColor: colors.orangeSoft,
+    padding: 16,
+    marginBottom: 14,
+  },
+  waitingCardTitle: {
+    color: colors.orangeDark,
+    fontSize: 14,
+    fontWeight: '900',
+  },
+  waitingCardBody: {
+    color: colors.ink,
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: 5,
   },
   distanceCard: {
     borderRadius: 26,

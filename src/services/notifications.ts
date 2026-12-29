@@ -6,6 +6,7 @@ import {
   ALARM_SOUND_FILE,
   ARRIVAL_CHANNEL_ID,
   DISMISS_ACTION_ID,
+  LEGACY_ARRIVAL_CHANNEL_IDS,
   PROGRESS_CHANNEL_ID,
   PROGRESS_NOTIFICATION_ID,
   RELIABILITY_TEST_CATEGORY_ID,
@@ -15,6 +16,7 @@ import {
 } from '../constants';
 import type { ActiveTrip } from '../types';
 import { formatDistance } from '../utils/distance';
+import { alarmRearmDistanceMeters } from '../utils/tripStatus';
 
 Notifications.setNotificationHandler({
   handleNotification: async (notification) => {
@@ -36,6 +38,11 @@ Notifications.setNotificationHandler({
 
 export async function configureNotifications(): Promise<void> {
   if (Platform.OS === 'android') {
+    for (const channelId of LEGACY_ARRIVAL_CHANNEL_IDS) {
+      await Notifications.deleteNotificationChannelAsync(channelId).catch(
+        () => undefined,
+      );
+    }
     await Notifications.setNotificationChannelAsync(ARRIVAL_CHANNEL_ID, {
       name: 'Arrival alarms',
       description: 'Loud alerts when you reach your destination radius.',
@@ -170,8 +177,14 @@ export async function showProgressNotification(
   await Notifications.scheduleNotificationAsync({
     identifier: PROGRESS_NOTIFICATION_ID,
     content: {
-      title: `Trip armed · ${formatDistance(trip.lastDistanceMeters)} left`,
-      body: `WakeStop is watching for ${trip.destination.name}.`,
+      title: trip.alarmArmed
+        ? `Trip armed · ${formatDistance(trip.lastDistanceMeters)} left`
+        : `Waiting to leave ${trip.destination.name}`,
+      body: trip.alarmArmed
+        ? `WakeStop is watching for ${trip.destination.name}.`
+        : `The alarm arms once you are more than ${formatDistance(
+            alarmRearmDistanceMeters(trip.radiusMeters),
+          )} away.`,
       data: { type: 'trip-progress', tripId: trip.id },
       priority: Notifications.AndroidNotificationPriority.LOW,
       sound: false,

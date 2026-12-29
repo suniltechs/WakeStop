@@ -1,5 +1,4 @@
 import { useMemo } from 'react';
-import * as Haptics from 'expo-haptics';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { AntDesign } from '@react-native-vector-icons/ant-design/static';
@@ -75,7 +74,6 @@ export function BottomNavigation({
 
   const handleChange = (tab: AppTab) => {
     if (tab === activeTab) return;
-    void Haptics.selectionAsync().catch(() => undefined);
     onChange(tab);
   };
 

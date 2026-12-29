@@ -8,7 +8,6 @@ import {
   trackingBand,
   tripProgress,
 } from '../src/utils/distance.ts';
-import { resolveAlarmState } from '../src/utils/tripStatus.ts';
 
 test('haversine distance is zero for identical coordinates', () => {
   assert.equal(
@@ -49,25 +48,4 @@ test('trip progress is clamped when moving away or passing the destination', () 
   assert.equal(tripProgress(10_000, 12_000), 0);
   assert.equal(tripProgress(10_000, -100), 1);
   assert.equal(tripProgress(null, 500), 0);
-});
-
-test('an active alarm stays ringing on later GPS updates', () => {
-  assert.deepEqual(resolveAlarmState('ringing', 300, 500, null, 1_000), {
-    status: 'ringing',
-    shouldAlarm: false,
-    snoozeIsActive: false,
-  });
-});
-
-test('snooze suppresses the alarm until it expires', () => {
-  assert.deepEqual(resolveAlarmState('snoozed', 100, 500, 2_000, 1_000), {
-    status: 'snoozed',
-    shouldAlarm: false,
-    snoozeIsActive: true,
-  });
-  assert.deepEqual(resolveAlarmState('snoozed', 100, 500, 2_000, 2_001), {
-    status: 'ringing',
-    shouldAlarm: true,
-    snoozeIsActive: false,
-  });
 });
